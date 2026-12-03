@@ -1,0 +1,665 @@
+use axum::{
+    Form, Router,
+    extract::{DefaultBodyLimit, Multipart, Path, State},
+    http::{HeaderMap, StatusCode, header},
+    response::{Html, IntoResponse, Redirect, Response},
+    routing::{get, post},
+};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeMap,
+    fmt::Write,
+    sync::{Arc, Mutex},
+};
+use uuid::Uuid;
+
+type Db = Arc<Mutex<Connection>>;
+type Answers = BTreeMap<String, String>;
+type Result<T> = std::result::Result<T, AppError>;
+
+const QUESTIONS: [(&str, &str); 9] = [
+    ("nickname", "呼ばれたい名前・ニックネーム"),
+    ("personality", "自分の性格をひと言で表すと？"),
+    ("values", "人生で大切にしていることは？"),
+    ("strengths", "自分の得意なことは？"),
+    ("weaknesses", "苦手なこと・つい避けることは？"),
+    ("humor", "どんなことで笑う？"),
+    ("conflict", "意見が合わないときどうする？"),
+    ("dream", "これからやってみたいことは？"),
+    ("appearance", "外見・雰囲気（任意）"),
+];
+const GENRES: &[&str] = &[
+    "日常コメディ",
+    "恋愛",
+    "SF・宇宙",
+    "ファンタジー",
+    "ミステリー",
+    "ホラー",
+    "青春・学園",
+    "歴史・時代劇",
+    "異世界転生",
+    "ビジネス",
+    "心理ドラマ",
+    "完全おまかせ",
+];
+const RELATIONSHIPS: &[&str] = &[
+    "友達",
+    "恋人",
+    "夫婦",
+    "家族",
+    "初対面",
+    "ライバル",
+    "仕事仲間",
+    "その他（自由入力）",
+];
+const MOODS: &[&str] = &["爆笑", "感動", "カオス", "シリアス"];
+
+struct AppError(StatusCode, &'static str);
+
+impl From<rusqlite::Error> for AppError {
+    fn from(error: rusqlite::Error) -> Self {
+        eprintln!("{error}");
+        Self(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "保存先にアクセスできませんでした。",
+        )
+    }
+}
+
+impl IntoResponse for AppError {
+    fn into_response(self) -> Response {
+        (
+            self.0,
+            page(
+                "お知らせ",
+                &format!("<h1>{}</h1><a href='/'>マイページへ</a>", self.1),
+            ),
+        )
+            .into_response()
+    }
+}
+
+fn invalid(message: &'static str) -> AppError {
+    AppError(StatusCode::BAD_REQUEST, message)
+}
+
+#[derive(Serialize, Deserialize)]
+struct Backup {
+    #[serde(default = "backup_version")]
+    version: u8,
+    answers: Answers,
+}
+fn backup_version() -> u8 {
+    1
+}
+
+fn esc(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
+fn page(title: &str, body: &str) -> Html<String> {
+    Html(format!(
+        r##"<!doctype html><html lang="ja"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#122447"><title>{} | PERSONA</title>
+<link rel="stylesheet" href="/style.css"></head><body><div class="shell">
+<header><a href="/" class="brand">PERSONA<span class="dot">.</span></a>
+<nav aria-label="メイン"><a href="/works">作品を読む</a><a href="/personas">ペルソナを探す</a></nav></header>
+<main>{body}</main><footer>PERSONA</footer></div></body></html>"##,
+        esc(title)
+    ))
+}
+
+fn browser(headers: &HeaderMap) -> Option<Uuid> {
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(';'))
+        .filter_map(|part| part.trim().strip_prefix("persona="))
+        .find_map(|value| Uuid::parse_str(value).ok())
+}
+
+async fn session(request: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    if browser(request.headers()).is_some() {
+        return next.run(request).await;
+    }
+    if request.method() != axum::http::Method::GET {
+        return invalid("ページを開き直してからもう一度お試しください。").into_response();
+    }
+    let id = Uuid::new_v4();
+    let cookie = format!("persona={id}; Path=/; HttpOnly; SameSite=Strict; Max-Age=31536000");
+    let mut request = request;
+    request
+        .headers_mut()
+        .append(header::COOKIE, format!("persona={id}").parse().unwrap());
+    let mut response = next.run(request).await;
+    response
+        .headers_mut()
+        .append(header::SET_COOKIE, cookie.parse().unwrap());
+    response
+}
+
+fn owner(headers: &HeaderMap) -> String {
+    browser(headers).expect("session middleware").to_string()
+}
+
+fn read_answers(db: &Db, owner: &str) -> Result<Answers> {
+    let raw: Option<String> = db
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT answers FROM profiles WHERE owner = ?1",
+            [owner],
+            |row| row.get(0),
+        )
+        .optional()?;
+    raw.map(|raw| {
+        serde_json::from_str(&raw).map_err(|_| {
+            AppError(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "プロフィールを読み込めませんでした。",
+            )
+        })
+    })
+    .unwrap_or_else(|| Ok(Answers::new()))
+}
+
+fn save_answers(db: &Db, owner: &str, answers: Answers) -> Result<()> {
+    let answers: Answers = QUESTIONS
+        .iter()
+        .filter_map(|(key, _)| {
+            answers
+                .get(*key)
+                .map(|value| (key.to_string(), value.chars().take(20000).collect()))
+        })
+        .collect();
+    db.lock().unwrap().execute(
+        "INSERT INTO profiles VALUES (?1, ?2) ON CONFLICT(owner) DO UPDATE SET answers = excluded.answers",
+        params![owner, serde_json::to_string(&answers).unwrap()],
+    )?;
+    Ok(())
+}
+
+fn profile_text(answers: &Answers) -> String {
+    let mut result = "PERSONA / 共有用プロフィール".to_owned();
+    for (key, label) in QUESTIONS {
+        let answer = answers
+            .get(key)
+            .map(String::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("未回答");
+        write!(result, "\n\n{label}\n{answer}").unwrap();
+    }
+    result
+}
+
+fn tile(path: &str, icon: &str, title: &str, caption: &str) -> String {
+    format!(
+        "<a class='tile' href='{path}'><span class='ico'>{icon}</span><strong>{title}</strong><span>{caption}</span></a>"
+    )
+}
+
+async fn home(State(db): State<Db>, headers: HeaderMap) -> Result<Html<String>> {
+    let answers = read_answers(&db, &owner(&headers))?;
+    let name = answers
+        .get("nickname")
+        .filter(|s| !s.trim().is_empty())
+        .map(String::as_str)
+        .unwrap_or("ゲスト");
+    let count = answers
+        .values()
+        .filter(|value| !value.trim().is_empty())
+        .count();
+    let tiles = [
+        tile("/profile", "✍️", "PERSONAを作る", "質問に答える・編集する"),
+        tile(
+            "/profile/export",
+            "📤",
+            "PERSONA抽出",
+            "共有用プロフィールを取り出す",
+        ),
+        tile("/story", "📖", "ふたりのSTORY", "相手のPERSONAと物語を作る"),
+        tile("/backup", "💾", "バックアップ", "保存・別の端末から復元"),
+        tile(
+            "/personas/new",
+            "👤",
+            "ペルソナを公開する",
+            "創作に使っていい設定を公開",
+        ),
+        tile(
+            "/works/new",
+            "📝",
+            "小説を投稿する",
+            "できあがった小説を公開",
+        ),
+    ]
+    .join("");
+    Ok(page(
+        "マイページ",
+        &format!(
+            "<h1>今日は何をする？</h1><div class='panel'><strong>{}さんのPERSONA</strong><p>回答済み {count} / 9 問</p></div><div class='grid'>{tiles}</div>",
+            esc(name)
+        ),
+    ))
+}
+
+async fn edit_profile(State(db): State<Db>, headers: HeaderMap) -> Result<Html<String>> {
+    let answers = read_answers(&db, &owner(&headers))?;
+    let mut html = "<h1>PERSONAを作る</h1><form method='post'>".to_owned();
+    for (index, (key, label)) in QUESTIONS.iter().enumerate() {
+        let answer = answers.get(*key).map(String::as_str).unwrap_or_default();
+        write!(html, "<div class='question'><label for='{key}'>{}. {label}</label><textarea id='{key}' name='{key}' maxlength='20000'>{}</textarea></div>", index + 1, esc(answer)).unwrap();
+    }
+    html.push_str("<button class='btn'>保存して確認する</button></form>");
+    Ok(page("PERSONA編集", &html))
+}
+
+async fn update_profile(
+    State(db): State<Db>,
+    headers: HeaderMap,
+    Form(answers): Form<Answers>,
+) -> Result<Redirect> {
+    save_answers(&db, &owner(&headers), answers)?;
+    Ok(Redirect::to("/profile/export"))
+}
+
+async fn export_profile(State(db): State<Db>, headers: HeaderMap) -> Result<Html<String>> {
+    let profile = profile_text(&read_answers(&db, &owner(&headers))?);
+    Ok(page(
+        "PERSONA抽出",
+        &format!(
+            "<h1>PERSONA抽出</h1><p>共有したい内容を選択してコピーできます。</p><textarea class='copy' readonly aria-label='共有用プロフィール'>{}</textarea><div class='actions'><a class='btn secondary' href='/profile'>回答を編集する</a><a class='btn' href='/story'>ふたりのSTORYへ</a></div>",
+            esc(&profile)
+        ),
+    ))
+}
+
+fn select(name: &str, label: &str, values: &[&str]) -> String {
+    let options: String = values
+        .iter()
+        .map(|value| format!("<option>{}</option>", esc(value)))
+        .collect();
+    format!(
+        "<label for='{name}'>{label}</label><select name='{name}' id='{name}'>{options}</select>"
+    )
+}
+
+fn story_form(partner: &str) -> Html<String> {
+    page(
+        "ふたりのSTORY",
+        &format!(
+            "<h1>ふたりのSTORY</h1><form method='post' action='/story'><label for='partner'>相手のPERSONA</label><textarea id='partner' name='partner' required maxlength='20000'>{}</textarea>{}<label for='relationship_other'>関係性の自由入力（任意）</label><input name='relationship_other' id='relationship_other' maxlength='160'>{}{}<label for='scene'>シチュエーション（任意）</label><textarea name='scene' id='scene' maxlength='2000'></textarea><button class='btn'>AI用プロンプトを作る</button></form>",
+            esc(partner),
+            select("relationship", "ふたりの関係性", RELATIONSHIPS),
+            select("genre", "ジャンル", GENRES),
+            select("mood", "物語の雰囲気", MOODS)
+        ),
+    )
+}
+
+async fn story() -> Html<String> {
+    story_form("")
+}
+
+#[derive(Deserialize)]
+struct Story {
+    partner: String,
+    relationship: String,
+    relationship_other: String,
+    genre: String,
+    mood: String,
+    scene: String,
+}
+
+async fn story_prompt(
+    State(db): State<Db>,
+    headers: HeaderMap,
+    Form(story): Form<Story>,
+) -> Result<Html<String>> {
+    let partner = required(&story.partner, 20000)?;
+    let relationship = if story.relationship == "その他（自由入力）" {
+        story.relationship_other.chars().take(160).collect()
+    } else {
+        story.relationship
+    };
+    let scene: String = story.scene.chars().take(2000).collect();
+    let profile = profile_text(&read_answers(&db, &owner(&headers))?);
+    let prompt = format!(
+        "以下の2人のPERSONAを参考に、{}の創作ストーリーを日本語で書いてください。本人の発言や行動を保証するものではありません。\n\n【自分】\n{profile}\n\n【相手】\n{partner}\n\n【ふたりの関係性】\n{relationship}\n\n【雰囲気】\n{}\n\n【シチュエーション】\n{}\n\nふたりの個性が自然に表れる物語にしてください。印象的なタイトルを付け、物語の展開でタイトルの意味を回収してください。自然な伏線を仕込み、回収できるものを回収してください。最後に短い次回予告を付け、続編では予告や未回収の伏線を活かしてください。",
+        story.genre,
+        story.mood,
+        if scene.trim().is_empty() {
+            "おまかせ"
+        } else {
+            &scene
+        }
+    );
+    Ok(page(
+        "AI用プロンプト",
+        &format!(
+            "<h1>AI用プロンプト</h1><p>コピーしてAIに渡し、できあがった小説を投稿できます。</p><textarea class='copy' readonly aria-label='AI用プロンプト'>{}</textarea><a href='/works/new' class='btn'>できた小説を投稿する</a>",
+            esc(&prompt)
+        ),
+    ))
+}
+
+async fn backup_page() -> Html<String> {
+    page(
+        "バックアップ",
+        "<h1>バックアップ</h1><a class='btn secondary' href='/backup/download'>バックアップを保存</a><form method='post' enctype='multipart/form-data'><label for='backup'>バックアップから復元</label><input type='file' id='backup' name='backup' accept='.json,application/json' required><label class='check'><input type='checkbox' name='confirm' value='yes' required>現在の回答を上書きする</label><button class='btn'>復元する</button></form>",
+    )
+}
+
+async fn download_backup(State(db): State<Db>, headers: HeaderMap) -> Result<Response> {
+    let data = Backup {
+        version: 1,
+        answers: read_answers(&db, &owner(&headers))?,
+    };
+    Ok((
+        [
+            (header::CONTENT_TYPE, "application/json"),
+            (
+                header::CONTENT_DISPOSITION,
+                "attachment; filename=persona-backup.json",
+            ),
+        ],
+        serde_json::to_string_pretty(&data).unwrap(),
+    )
+        .into_response())
+}
+
+async fn restore_backup(
+    State(db): State<Db>,
+    headers: HeaderMap,
+    mut form: Multipart,
+) -> Result<Redirect> {
+    let error = || invalid("バックアップと確認欄を確認してください。");
+    let mut backup: Option<Backup> = None;
+    let mut confirmed = false;
+    while let Some(field) = form.next_field().await.map_err(|_| error())? {
+        match field.name() {
+            Some("backup") => {
+                let bytes = field.bytes().await.map_err(|_| error())?;
+                backup = Some(serde_json::from_slice(&bytes).map_err(|_| error())?);
+            }
+            Some("confirm") => confirmed = field.text().await.map_err(|_| error())? == "yes",
+            _ => {}
+        }
+    }
+    let data = backup
+        .filter(|data| confirmed && data.version == 1)
+        .ok_or_else(error)?;
+    save_answers(&db, &owner(&headers), data.answers)?;
+    Ok(Redirect::to("/profile/export"))
+}
+
+fn required(value: &str, max: usize) -> Result<&str> {
+    let value = value.trim();
+    if value.is_empty() || value.chars().count() > max {
+        return Err(invalid("入力が空か、文字数の上限を超えています。"));
+    }
+    Ok(value)
+}
+
+async fn new_persona() -> Html<String> {
+    page(
+        "ペルソナ公開",
+        "<h1>ペルソナを公開する</h1><p class='lead'>ほかの人が創作に使っていい設定を入力します。</p><form method='post'><label for='name'>名前</label><input id='name' name='name' maxlength='60' required><label for='description'>紹介・性格・口調</label><textarea id='description' name='description' maxlength='3000' required></textarea><label class='check'><input type='checkbox' name='consent' value='yes' required>この設定を公開し、ほかの人が創作に使うことに同意します</label><button class='btn'>公開する</button></form>",
+    )
+}
+
+#[derive(Deserialize)]
+struct PublicPersona {
+    name: String,
+    description: String,
+    consent: String,
+}
+
+async fn publish_persona(
+    State(db): State<Db>,
+    headers: HeaderMap,
+    Form(form): Form<PublicPersona>,
+) -> Result<Redirect> {
+    if form.consent != "yes" {
+        return Err(invalid("公開への同意が必要です。"));
+    }
+    let name = required(&form.name, 60)?;
+    let description = required(&form.description, 3000)?;
+    db.lock().unwrap().execute(
+        "INSERT INTO personas(owner, name, description) VALUES (?1, ?2, ?3)",
+        params![owner(&headers), name, description],
+    )?;
+    Ok(Redirect::to("/personas"))
+}
+
+async fn personas(State(db): State<Db>, headers: HeaderMap) -> Result<Html<String>> {
+    let db = db.lock().unwrap();
+    let viewer = owner(&headers);
+    let mut query =
+        db.prepare("SELECT id, name, description, owner FROM personas ORDER BY id DESC LIMIT 30")?;
+    let mut html = "<h1>ペルソナを探す</h1><a class='btn secondary' href='/personas/new'>ペルソナを公開する</a>".to_owned();
+    let mut rows = query.query([])?;
+    let mut any = false;
+    while let Some(row) = rows.next()? {
+        any = true;
+        let id: i64 = row.get(0)?;
+        let name: String = row.get(1)?;
+        let description: String = row.get(2)?;
+        let creator: String = row.get(3)?;
+        write!(html, "<article class='panel'><h2>{}</h2><p class='text'>{}</p><a class='btn' href='/personas/{id}/story'>この人と物語を作る</a>", esc(&name), esc(&description)).unwrap();
+        if creator == viewer {
+            write!(html, "<form method='post' action='/personas/{id}/remove'><button class='btn secondary'>公開を取り下げる</button></form>").unwrap();
+        }
+        html.push_str("</article>");
+    }
+    if !any {
+        html.push_str("<p>公開されたペルソナはまだありません。</p>");
+    }
+    Ok(page("ペルソナ一覧", &html))
+}
+
+async fn persona_story(State(db): State<Db>, Path(id): Path<i64>) -> Result<Html<String>> {
+    let partner = db
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT name, description FROM personas WHERE id = ?1",
+            [id],
+            |row| {
+                Ok(format!(
+                    "名前：{}\n{}",
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?
+                ))
+            },
+        )
+        .optional()?
+        .ok_or(AppError(
+            StatusCode::NOT_FOUND,
+            "公開ペルソナが見つかりませんでした。",
+        ))?;
+    Ok(story_form(&partner))
+}
+
+async fn remove_persona(
+    State(db): State<Db>,
+    Path(id): Path<i64>,
+    headers: HeaderMap,
+) -> Result<Redirect> {
+    db.lock().unwrap().execute(
+        "DELETE FROM personas WHERE id = ?1 AND owner = ?2",
+        params![id, owner(&headers)],
+    )?;
+    Ok(Redirect::to("/personas"))
+}
+
+async fn new_work() -> Html<String> {
+    page(
+        "小説投稿",
+        "<h1>小説を投稿する</h1><p class='lead'>AIで作った小説を貼り付けて、無料で読める作品として公開できます。</p><form method='post'><label for='title'>タイトル</label><input id='title' name='title' maxlength='100' required><label for='body'>本文</label><textarea class='copy' id='body' name='body' maxlength='20000' required></textarea><label class='check'><input type='checkbox' name='consent' value='yes' required>公開してよい内容であることを確認しました</label><button class='btn'>公開する</button></form>",
+    )
+}
+
+#[derive(Deserialize)]
+struct Work {
+    title: String,
+    body: String,
+    consent: String,
+}
+
+async fn publish_work(
+    State(db): State<Db>,
+    headers: HeaderMap,
+    Form(work): Form<Work>,
+) -> Result<Redirect> {
+    if work.consent != "yes" {
+        return Err(invalid("公開への確認が必要です。"));
+    }
+    let title = required(&work.title, 100)?;
+    let body = required(&work.body, 20000)?;
+    let db = db.lock().unwrap();
+    db.execute(
+        "INSERT INTO works (owner, title, body) VALUES (?1, ?2, ?3)",
+        params![owner(&headers), title, body],
+    )?;
+    Ok(Redirect::to(&format!("/works/{}", db.last_insert_rowid())))
+}
+
+async fn works(State(db): State<Db>) -> Result<Html<String>> {
+    let db = db.lock().unwrap();
+    let mut query =
+        db.prepare("SELECT id, title, substr(body, 1, 110) FROM works ORDER BY id DESC LIMIT 30")?;
+    let mut html =
+        "<h1>新着小説</h1><a class='btn secondary' href='/works/new'>小説を投稿する</a>".to_owned();
+    let mut rows = query.query([])?;
+    let mut any = false;
+    while let Some(row) = rows.next()? {
+        any = true;
+        let id: i64 = row.get(0)?;
+        let title: String = row.get(1)?;
+        let excerpt: String = row.get(2)?;
+        write!(html, "<article class='panel'><h2><a href='/works/{id}'>{}</a></h2><p class='text'>{}</p></article>", esc(&title), esc(&excerpt)).unwrap();
+    }
+    if !any {
+        html.push_str("<p>公開された小説はまだありません。</p>");
+    }
+    Ok(page("新着小説", &html))
+}
+
+async fn read_work(
+    State(db): State<Db>,
+    Path(id): Path<i64>,
+    headers: HeaderMap,
+) -> Result<Html<String>> {
+    let viewer = owner(&headers);
+    let db = db.lock().unwrap();
+    let (title, body, creator, count, voted): (String, String, String, i64, bool) = db
+        .query_row(
+            "SELECT title, body, owner,
+        (SELECT count(*) FROM votes WHERE work_id = works.id),
+        EXISTS(SELECT 1 FROM votes WHERE work_id = works.id AND owner = ?2)
+        FROM works WHERE id = ?1",
+            params![id, viewer],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
+        )
+        .optional()?
+        .ok_or(AppError(
+            StatusCode::NOT_FOUND,
+            "作品が見つかりませんでした。",
+        ))?;
+    let vote = if voted {
+        "投票済み"
+    } else {
+        "続きが読みたい"
+    };
+    let disabled = if voted { "disabled" } else { "" };
+    let mut html = format!(
+        "<a class='back' href='/works'>← 新着小説</a><h1>{}</h1><article class='story text'>{}</article><form method='post' action='/works/{id}/vote'><button class='btn' {disabled}>{vote} · {count}</button></form>",
+        esc(&title),
+        esc(&body)
+    );
+    if viewer == creator {
+        write!(html, "<form method='post' action='/works/{id}/remove'><label class='check'><input type='checkbox' required>公開を取り下げる</label><button class='btn secondary'>取り下げる</button></form>").unwrap();
+    }
+    Ok(page(&title, &html))
+}
+
+async fn vote(State(db): State<Db>, Path(id): Path<i64>, headers: HeaderMap) -> Result<Redirect> {
+    db.lock().unwrap().execute(
+        "INSERT INTO votes SELECT id, ?2 FROM works WHERE id = ?1 ON CONFLICT DO NOTHING",
+        params![id, owner(&headers)],
+    )?;
+    Ok(Redirect::to(&format!("/works/{id}")))
+}
+
+async fn remove_work(
+    State(db): State<Db>,
+    Path(id): Path<i64>,
+    headers: HeaderMap,
+) -> Result<Redirect> {
+    db.lock().unwrap().execute(
+        "DELETE FROM works WHERE id = ?1 AND owner = ?2",
+        params![id, owner(&headers)],
+    )?;
+    Ok(Redirect::to("/works"))
+}
+
+#[tokio::main]
+async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let connection =
+        Connection::open(std::env::var("PERSONA_DB").unwrap_or_else(|_| "persona.sqlite3".into()))?;
+    connection.execute_batch("PRAGMA foreign_keys = ON;
+        CREATE TABLE IF NOT EXISTS profiles (owner TEXT PRIMARY KEY, answers TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS personas (id INTEGER PRIMARY KEY AUTOINCREMENT, owner TEXT NOT NULL, name TEXT NOT NULL, description TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS works (id INTEGER PRIMARY KEY AUTOINCREMENT, owner TEXT NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS votes (work_id INTEGER REFERENCES works(id) ON DELETE CASCADE, owner TEXT NOT NULL, PRIMARY KEY(work_id, owner));")?;
+
+    let app = Router::new()
+        .route("/", get(home))
+        .route(
+            "/style.css",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
+                    include_str!("../style.css"),
+                )
+            }),
+        )
+        .route("/profile", get(edit_profile).post(update_profile))
+        .route("/profile/export", get(export_profile))
+        .route("/story", get(story).post(story_prompt))
+        .route("/backup", get(backup_page).post(restore_backup))
+        .route("/backup/download", get(download_backup))
+        .route("/personas", get(personas))
+        .route("/personas/new", get(new_persona).post(publish_persona))
+        .route("/personas/{id}/story", get(persona_story))
+        .route("/personas/{id}/remove", post(remove_persona))
+        .route("/works", get(works))
+        .route("/works/new", get(new_work).post(publish_work))
+        .route("/works/{id}", get(read_work))
+        .route("/works/{id}/vote", post(vote))
+        .route("/works/{id}/remove", post(remove_work))
+        .layer(DefaultBodyLimit::max(2 * 1024 * 1024))
+        .layer(axum::middleware::from_fn(session))
+        .with_state(Arc::new(Mutex::new(connection)));
+    let address = std::env::var("PERSONA_BIND").unwrap_or_else(|_| "127.0.0.1:3000".into());
+    let listener = tokio::net::TcpListener::bind(&address).await?;
+    println!("PERSONA http://{}", listener.local_addr()?);
+    axum::serve(listener, app).await?;
+    Ok(())
+}
