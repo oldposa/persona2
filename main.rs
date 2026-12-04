@@ -109,23 +109,23 @@ fn page(title: &str, body: &str) -> Html<String> {
 
 fn layout(title: &str, body: &str, feed: bool) -> Html<String> {
     let center = if feed {
-        r#"<a class="brand feed-brand" href="/works">小説</a>"#
+        r#"<a class="brand feed-brand" href="/works">本棚</a>"#
     } else {
         r#"<a class="brand" href="/">PERSONA<span class="dot">.</span></a>"#
     };
     let action = if feed {
-        r#"<a class="header-post" href="/works/new">投稿する</a>"#
+        r#"<a class="header-post" href="/works/new">保存する</a>"#
     } else {
         ""
     };
     Html(format!(
         r##"<!doctype html><html lang="ja"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<meta name="theme-color" content="#122447"><title>{} | PERSONA</title>
+<meta name="robots" content="noindex,nofollow"><meta name="theme-color" content="#122447"><title>{} | PERSONA</title>
 <link rel="stylesheet" href="/style.css"></head><body><div class="shell">
 <header class="site-header">
 <details class="site-menu"><summary>☰ メニュー</summary>
-<nav aria-label="メイン"><a href="/">トップ</a><a href="/works">小説を読む</a><a href="/personas">ペルソナを探す</a></nav>
+<nav aria-label="メイン"><a href="/">トップ</a><a href="/works">自分の本棚</a><a href="/personas">自分のペルソナ</a></nav>
 </details>{center}{action}</header>
 <main>{body}</main></div></body></html>"##,
         esc(title)
@@ -142,23 +142,32 @@ fn browser(headers: &HeaderMap) -> Option<Uuid> {
         .find_map(|value| Uuid::parse_str(value).ok())
 }
 
-async fn session(request: axum::extract::Request, next: axum::middleware::Next) -> Response {
-    if browser(request.headers()).is_some() {
-        return next.run(request).await;
+async fn session(mut request: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    let mut cookie = None;
+    if browser(request.headers()).is_none() {
+        if request.method() != axum::http::Method::GET {
+            return invalid("ページを開き直してからもう一度お試しください。").into_response();
+        }
+        let id = Uuid::new_v4();
+        let secure = if std::env::var_os("RENDER").is_some() {
+            "; Secure"
+        } else {
+            ""
+        };
+        cookie = Some(format!(
+            "persona={id}; Path=/; HttpOnly; SameSite=Lax; Max-Age=31536000{secure}"
+        ));
+        request
+            .headers_mut()
+            .append(header::COOKIE, format!("persona={id}").parse().unwrap());
     }
-    if request.method() != axum::http::Method::GET {
-        return invalid("ページを開き直してからもう一度お試しください。").into_response();
-    }
-    let id = Uuid::new_v4();
-    let cookie = format!("persona={id}; Path=/; HttpOnly; SameSite=Strict; Max-Age=31536000");
-    let mut request = request;
-    request
-        .headers_mut()
-        .append(header::COOKIE, format!("persona={id}").parse().unwrap());
     let mut response = next.run(request).await;
-    response
-        .headers_mut()
-        .append(header::SET_COOKIE, cookie.parse().unwrap());
+    let headers = response.headers_mut();
+    if let Some(cookie) = cookie {
+        headers.append(header::SET_COOKIE, cookie.parse().unwrap());
+    }
+    headers.insert(header::CACHE_CONTROL, "private, no-store".parse().unwrap());
+    headers.insert(header::REFERRER_POLICY, "no-referrer".parse().unwrap());
     response
 }
 
@@ -216,54 +225,23 @@ fn profile_text(answers: &Answers) -> String {
     result
 }
 
-fn tile(path: &str, icon: &str, title: &str, caption: &str) -> String {
-    format!(
-        "<a class='tile' href='{path}'><span class='ico'>{icon}</span><strong>{title}</strong><span>{caption}</span></a>"
-    )
+fn tile(path: &str, title: &str, caption: &str) -> String {
+    format!("<a class='tile' href='{path}'><strong>{title}</strong><span>{caption}</span></a>")
 }
 
-async fn home(State(db): State<Db>, headers: HeaderMap) -> Result<Html<String>> {
-    let answers = read_answers(&db, &owner(&headers))?;
-    let name = answers
-        .get("nickname")
-        .filter(|s| !s.trim().is_empty())
-        .map(String::as_str)
-        .unwrap_or("ゲスト");
-    let count = answers
-        .values()
-        .filter(|value| !value.trim().is_empty())
-        .count();
+async fn home() -> Html<String> {
     let tiles = [
-        tile("/profile", "✍️", "PERSONAを作る", "質問に答える・編集する"),
-        tile(
-            "/profile/export",
-            "📤",
-            "PERSONA抽出",
-            "共有用プロフィールを取り出す",
-        ),
-        tile("/story", "📖", "ふたりのSTORY", "相手のPERSONAと物語を作る"),
-        tile("/backup", "💾", "バックアップ", "保存・別の端末から復元"),
-        tile(
-            "/personas/new",
-            "👤",
-            "ペルソナを公開する",
-            "創作に使っていい設定を公開",
-        ),
-        tile(
-            "/works/new",
-            "📝",
-            "小説を投稿する",
-            "できあがった小説を公開",
-        ),
+        tile("/personas", "ペルソナを作る", "物語に登場する人物を登録"),
+        tile("/story/cast", "２人で物語を作る", "登場人物とお題を選ぶ"),
+        tile("/works", "自分の本棚", "保存した小説を読む"),
     ]
     .join("");
-    Ok(page(
+    page(
         "マイページ",
         &format!(
-            "<h1>今日は何をする？</h1><div class='panel'><strong>{}さんのPERSONA</strong><p>回答済み {count} / 9 問</p></div><div class='grid'>{tiles}</div>",
-            esc(name)
+            "<h1>今日は何をする？</h1><div class='grid'>{tiles}</div><nav class='home-links' aria-label='プロフィール設定'><a href='/profile'>自分のプロフィール</a><a href='/profile/export'>プロフィール抽出</a><a href='/backup'>プロフィールのバックアップ</a></nav>"
         ),
-    ))
+    )
 }
 
 async fn edit_profile(State(db): State<Db>, headers: HeaderMap) -> Result<Html<String>> {
@@ -334,16 +312,16 @@ impl Cast {
     }
 }
 
-fn public_persona(db: &Connection, id: i64) -> Result<(String, String)> {
+fn personal_persona(db: &Connection, id: i64, viewer: &str) -> Result<(String, String)> {
     db.query_row(
-        "SELECT name, description FROM personas WHERE id = ?1",
-        [id],
+        "SELECT name, description FROM personas WHERE id = ?1 AND owner = ?2",
+        params![id, viewer],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )
     .optional()?
     .ok_or(AppError(
         StatusCode::NOT_FOUND,
-        "公開ペルソナが見つかりませんでした。",
+        "ペルソナが見つかりませんでした。",
     ))
 }
 
@@ -351,14 +329,15 @@ fn persona_text((name, description): (String, String)) -> String {
     format!("名前：{name}\n{description}")
 }
 
-fn cast_selects(db: &Connection, cast: &Cast, required: bool) -> Result<String> {
+fn cast_selects(db: &Connection, cast: &Cast, required: bool, viewer: &str) -> Result<String> {
     let selected = cast.ids()?;
     for id in selected.into_iter().flatten() {
-        public_persona(db, id)?;
+        personal_persona(db, id, viewer)?;
     }
-    let mut query = db.prepare("SELECT id, name FROM personas ORDER BY name, id")?;
+    let mut query =
+        db.prepare("SELECT id, name FROM personas WHERE owner = ?1 ORDER BY name, id")?;
     let options = query
-        .query_map([], |row| {
+        .query_map([viewer], |row| {
             Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
         })?
         .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -408,14 +387,24 @@ fn story_form(fields: &str, cast_mode: bool) -> Html<String> {
 
 async fn story() -> Html<String> {
     story_form(
-        "<label for='partner'>相手のPERSONA</label><textarea id='partner' name='partner' required maxlength='20000'></textarea><a class='back' href='/personas'>公開ペルソナを探す</a>",
+        "<label for='partner'>相手のPERSONA</label><textarea id='partner' name='partner' required maxlength='20000'></textarea><a class='back' href='/personas'>自分のペルソナを見る</a>",
         false,
     )
 }
 
-async fn story_cast(State(db): State<Db>, Query(cast): Query<Cast>) -> Result<Html<String>> {
-    let fields = cast_selects(&db.lock().unwrap(), &cast, true)?;
-    Ok(story_form(&fields, true))
+async fn story_cast(
+    State(db): State<Db>,
+    headers: HeaderMap,
+    Query(cast): Query<Cast>,
+) -> Result<Html<String>> {
+    let fields = cast_selects(&db.lock().unwrap(), &cast, true, &owner(&headers))?;
+    Ok(story_form(
+        &format!(
+            "{}<a class='back' href='/personas/new'>ペルソナを追加する</a>",
+            fields
+        ),
+        true,
+    ))
 }
 
 #[derive(Deserialize)]
@@ -447,11 +436,11 @@ async fn story_prompt(
         return Err(invalid("２人目のペルソナを選んでください。"));
     }
     let profile = match first {
-        Some(id) => persona_text(public_persona(&db.lock().unwrap(), id)?),
+        Some(id) => persona_text(personal_persona(&db.lock().unwrap(), id, &owner(&headers))?),
         None => profile_text(&read_answers(&db, &owner(&headers))?),
     };
     let partner = match second {
-        Some(id) => persona_text(public_persona(&db.lock().unwrap(), id)?),
+        Some(id) => persona_text(personal_persona(&db.lock().unwrap(), id, &owner(&headers))?),
         None => required(&story.partner, 20000)?.to_owned(),
     };
     let relationship = if story.relationship == "その他（自由入力）" {
@@ -479,7 +468,7 @@ async fn story_prompt(
     Ok(page(
         "AI用プロンプト",
         &format!(
-            "<h1>AI用プロンプト</h1><p>コピーしてAIに渡し、できあがった小説を投稿できます。</p><textarea class='copy' readonly aria-label='AI用プロンプト'>{}</textarea><a href='{post_url}' class='btn'>できた小説を投稿する</a>",
+            "<h1>AI用プロンプト</h1><p>コピーしてAIに渡し、できあがった小説を自分の本棚に保存できます。</p><textarea class='copy' readonly aria-label='AI用プロンプト'>{}</textarea><a href='{post_url}' class='btn'>できた小説を保存する</a>",
             esc(&prompt)
         ),
     ))
@@ -545,26 +534,22 @@ fn required(value: &str, max: usize) -> Result<&str> {
 
 async fn new_persona() -> Html<String> {
     page(
-        "ペルソナ公開",
-        "<h1>ペルソナを公開する</h1><p class='lead'>ほかの人が創作に使っていい設定を入力します。</p><form method='post'><label for='name'>名前</label><input id='name' name='name' maxlength='60' required><label for='description'>紹介・性格・口調</label><textarea id='description' name='description' maxlength='3000' required></textarea><label class='check'><input type='checkbox' name='consent' value='yes' required>この設定を公開し、ほかの人が創作に使うことに同意します</label><button class='btn'>公開する</button></form>",
+        "ペルソナ登録",
+        "<h1>ペルソナを作る</h1><p class='lead'>物語に登場させたい人物の設定を登録します。</p><form method='post'><label for='name'>名前</label><input id='name' name='name' maxlength='60' required><label for='description'>紹介・性格・口調</label><textarea id='description' name='description' maxlength='3000' required></textarea><button class='btn'>保存する</button></form>",
     )
 }
 
 #[derive(Deserialize)]
-struct PublicPersona {
+struct PersonaForm {
     name: String,
     description: String,
-    consent: String,
 }
 
-async fn publish_persona(
+async fn save_persona(
     State(db): State<Db>,
     headers: HeaderMap,
-    Form(form): Form<PublicPersona>,
+    Form(form): Form<PersonaForm>,
 ) -> Result<Redirect> {
-    if form.consent != "yes" {
-        return Err(invalid("公開への同意が必要です。"));
-    }
     let name = required(&form.name, 60)?;
     let description = required(&form.description, 3000)?;
     db.lock().unwrap().execute(
@@ -583,10 +568,12 @@ async fn personas(
     let db = db.lock().unwrap();
     let viewer = owner(&headers);
     let mut query = db.prepare(
-        "SELECT id, name, description, owner FROM personas ORDER BY id DESC LIMIT 31 OFFSET ?1",
+        "SELECT id, name, description FROM personas WHERE owner = ?1 ORDER BY id DESC LIMIT 31 OFFSET ?2",
     )?;
-    let mut html = "<h1>ペルソナを探す</h1><a class='btn secondary' href='/personas/new'>ペルソナを公開する</a>".to_owned();
-    let mut rows = query.query([(page_number - 1) * 30])?;
+    let mut html =
+        "<h1>自分のペルソナ</h1><a class='btn secondary' href='/personas/new'>ペルソナを作る</a>"
+            .to_owned();
+    let mut rows = query.query(params![viewer, (page_number - 1) * 30])?;
     let mut count = 0;
     while count < 30 {
         let Some(row) = rows.next()? else { break };
@@ -594,15 +581,11 @@ async fn personas(
         let id: i64 = row.get(0)?;
         let name: String = row.get(1)?;
         let description: String = row.get(2)?;
-        let creator: String = row.get(3)?;
         write!(html, "<article class='panel'><h2><a href='/personas/{id}'>{}</a></h2><p class='text'>{}</p><a class='btn secondary' href='/personas/{id}'>登場する小説を見る</a>", esc(&name), esc(&description)).unwrap();
-        if creator == viewer {
-            write!(html, "<form method='post' action='/personas/{id}/remove'><button class='btn secondary'>公開を取り下げる</button></form>").unwrap();
-        }
         html.push_str("</article>");
     }
     if count == 0 {
-        html.push_str("<p>公開されたペルソナはまだありません。</p>");
+        html.push_str("<p>ペルソナはまだありません。</p>");
     }
     if page_number > 1 {
         write!(
@@ -626,12 +609,14 @@ async fn personas(
 async fn persona_page(
     State(db): State<Db>,
     Path(id): Path<i64>,
+    headers: HeaderMap,
     Query(query): Query<FeedQuery>,
 ) -> Result<Html<String>> {
     const LIMIT: i64 = 30;
     let page_number = i64::from(query.page.unwrap_or(1).max(1));
     let db = db.lock().unwrap();
-    let (name, description) = public_persona(&db, id)?;
+    let viewer = owner(&headers);
+    let (name, description) = personal_persona(&db, id, &viewer)?;
     let mut html = format!(
         "<a class='back' href='/personas'>← ペルソナ一覧</a><h1>{}</h1><p class='text'>{}</p><a class='btn' href='/personas/{id}/story'>自分と物語を作る</a><a class='btn secondary' href='/story/cast?first={id}'>別のペルソナと物語を作る</a><h2>登場する小説</h2>",
         esc(&name),
@@ -639,10 +624,10 @@ async fn persona_page(
     );
     let mut statement = db.prepare(
         "SELECT w.id, w.title, substr(w.body, 1, 110) FROM work_personas p
-         JOIN works w ON w.id = p.work_id WHERE p.persona_id = ?1
-         ORDER BY w.id DESC LIMIT ?2 OFFSET ?3",
+         JOIN works w ON w.id = p.work_id WHERE p.persona_id = ?1 AND w.owner = ?2
+         ORDER BY w.id DESC LIMIT ?3 OFFSET ?4",
     )?;
-    let mut rows = statement.query(params![id, LIMIT + 1, (page_number - 1) * LIMIT])?;
+    let mut rows = statement.query(params![id, viewer, LIMIT + 1, (page_number - 1) * LIMIT])?;
     let mut count = 0;
     while count < LIMIT {
         let Some(row) = rows.next()? else { break };
@@ -673,11 +658,16 @@ async fn persona_page(
         .unwrap();
     }
     html.push_str("</nav>");
+    write!(html, "<form method='post' action='/personas/{id}/remove'><label class='check'><input type='checkbox' required>このペルソナを削除する</label><button class='btn secondary'>削除</button></form>").unwrap();
     Ok(page(&name, &html))
 }
 
-async fn persona_story(State(db): State<Db>, Path(id): Path<i64>) -> Result<Html<String>> {
-    let (name, _) = public_persona(&db.lock().unwrap(), id)?;
+async fn persona_story(
+    State(db): State<Db>,
+    Path(id): Path<i64>,
+    headers: HeaderMap,
+) -> Result<Html<String>> {
+    let (name, _) = personal_persona(&db.lock().unwrap(), id, &owner(&headers))?;
     Ok(story_form(
         &format!(
             "<p>相手のペルソナ {}</p><input type='hidden' name='second' value='{id}'>",
@@ -699,12 +689,16 @@ async fn remove_persona(
     Ok(Redirect::to("/personas"))
 }
 
-async fn new_work(State(db): State<Db>, Query(cast): Query<Cast>) -> Result<Html<String>> {
-    let fields = cast_selects(&db.lock().unwrap(), &cast, false)?;
+async fn new_work(
+    State(db): State<Db>,
+    headers: HeaderMap,
+    Query(cast): Query<Cast>,
+) -> Result<Html<String>> {
+    let fields = cast_selects(&db.lock().unwrap(), &cast, false, &owner(&headers))?;
     Ok(page(
-        "小説投稿",
+        "小説保存",
         &format!(
-            "<h1>小説を投稿する</h1><p class='lead'>AIで作った小説を貼り付けて、無料で読める作品として公開できます。</p><form method='post'><label for='title'>タイトル</label><input id='title' name='title' maxlength='100' required><label for='body'>本文</label><textarea class='copy' id='body' name='body' maxlength='20000' required></textarea>{fields}<label class='check'><input type='checkbox' name='consent' value='yes' required>公開してよい内容であることを確認しました</label><button class='btn'>公開する</button></form>"
+            "<h1>小説を保存する</h1><p class='lead'>AIで作った小説を貼り付けると、このブラウザから本棚で読めます。</p><form method='post'><label for='title'>タイトル</label><input id='title' name='title' maxlength='100' required><label for='body'>本文</label><textarea class='copy' id='body' name='body' maxlength='20000' required></textarea>{fields}<button class='btn'>保存する</button></form>"
         ),
     ))
 }
@@ -717,17 +711,13 @@ struct Work {
     second: String,
     title: String,
     body: String,
-    consent: String,
 }
 
-async fn publish_work(
+async fn save_work(
     State(db): State<Db>,
     headers: HeaderMap,
     Form(work): Form<Work>,
 ) -> Result<Redirect> {
-    if work.consent != "yes" {
-        return Err(invalid("公開への確認が必要です。"));
-    }
     let title = required(&work.title, 100)?;
     let body = required(&work.body, 20000)?;
     let cast = Cast {
@@ -742,15 +732,20 @@ async fn publish_work(
         params![owner(&headers), title, body],
     )?;
     let id = transaction.last_insert_rowid();
-    set_work_cast(&transaction, id, cast)?;
+    set_work_cast(&transaction, id, cast, &owner(&headers))?;
     transaction.commit()?;
     Ok(Redirect::to(&format!("/works/{id}")))
 }
 
-fn set_work_cast(db: &Connection, work_id: i64, cast: [Option<i64>; 2]) -> Result<()> {
+fn set_work_cast(
+    db: &Connection,
+    work_id: i64,
+    cast: [Option<i64>; 2],
+    viewer: &str,
+) -> Result<()> {
     db.execute("DELETE FROM work_personas WHERE work_id = ?1", [work_id])?;
     for persona_id in cast.into_iter().flatten() {
-        public_persona(db, persona_id)?;
+        personal_persona(db, persona_id, viewer)?;
         db.execute(
             "INSERT INTO work_personas (work_id, persona_id) VALUES (?1, ?2)",
             params![work_id, persona_id],
@@ -782,15 +777,15 @@ async fn edit_work_cast(
     let db = db.lock().unwrap();
     owned_work(&db, id, &owner(&headers))?;
     let mut query =
-        db.prepare("SELECT persona_id FROM work_personas WHERE work_id = ?1 ORDER BY rowid")?;
+        db.prepare("SELECT wp.persona_id FROM work_personas wp JOIN personas p ON p.id = wp.persona_id WHERE wp.work_id = ?1 AND p.owner = ?2 ORDER BY wp.rowid")?;
     let ids = query
-        .query_map([id], |row| row.get::<_, i64>(0))?
+        .query_map(params![id, owner(&headers)], |row| row.get::<_, i64>(0))?
         .collect::<std::result::Result<Vec<_>, _>>()?;
     let cast = Cast {
         first: ids.first().map(|id| id.to_string()).unwrap_or_default(),
         second: ids.get(1).map(|id| id.to_string()).unwrap_or_default(),
     };
-    let fields = cast_selects(&db, &cast, false)?;
+    let fields = cast_selects(&db, &cast, false, &owner(&headers))?;
     Ok(page(
         "登場人物を編集",
         &format!(
@@ -809,7 +804,7 @@ async fn update_work_cast(
     let transaction = &mut db.lock().unwrap();
     let transaction = transaction.transaction()?;
     owned_work(&transaction, id, &owner(&headers))?;
-    set_work_cast(&transaction, id, ids)?;
+    set_work_cast(&transaction, id, ids, &owner(&headers))?;
     transaction.commit()?;
     Ok(Redirect::to(&format!("/works/{id}")))
 }
@@ -819,43 +814,23 @@ struct FeedQuery {
     page: Option<u32>,
 }
 
-async fn works(State(db): State<Db>, Query(query): Query<FeedQuery>) -> Result<Html<String>> {
-    work_feed(&db, query, false)
-}
-
-async fn ranking(State(db): State<Db>, Query(query): Query<FeedQuery>) -> Result<Html<String>> {
-    work_feed(&db, query, true)
-}
-
-fn work_feed(db: &Db, query: FeedQuery, ranked: bool) -> Result<Html<String>> {
+async fn works(
+    State(db): State<Db>,
+    headers: HeaderMap,
+    Query(query): Query<FeedQuery>,
+) -> Result<Html<String>> {
     const LIMIT: i64 = 30;
     let page_number = i64::from(query.page.unwrap_or(1).max(1));
-    let offset = (page_number - 1) * LIMIT;
     let db = db.lock().unwrap();
-    let mut statement = db.prepare(if ranked {
-        "SELECT w.id, w.title, substr(w.body, 1, 110), count(*) AS score
-         FROM votes v JOIN works w ON w.id = v.work_id
-         WHERE v.voted_at >= unixepoch() - 604800
-         GROUP BY w.id
-         ORDER BY score DESC, w.id DESC LIMIT ?1 OFFSET ?2"
-    } else {
-        "SELECT w.id, w.title, substr(w.body, 1, 110),
-                (SELECT count(*) FROM votes v WHERE v.work_id = w.id)
-         FROM works w ORDER BY w.id DESC LIMIT ?1 OFFSET ?2"
-    })?;
-    let mut rows = statement.query(params![LIMIT + 1, offset])?;
-    let mut html = String::from("<nav class='feed-tabs' aria-label='小説の並び順'>");
-    for (selected, href, label) in [
-        (!ranked, "/works", "新着"),
-        (ranked, "/works/ranking", "ランキング"),
-    ] {
-        let current = if selected { " aria-current='page'" } else { "" };
-        write!(html, "<a href='{href}'{current}>{label}</a>").unwrap();
-    }
-    html.push_str("</nav>");
-    if ranked {
-        html.push_str("<p class='feed-note'>直近７日間の「続きが読みたい」順</p>");
-    }
+    let mut statement = db.prepare(
+        "SELECT id, title, substr(body, 1, 110) FROM works WHERE owner = ?1 ORDER BY id DESC LIMIT ?2 OFFSET ?3",
+    )?;
+    let mut rows = statement.query(params![
+        owner(&headers),
+        LIMIT + 1,
+        (page_number - 1) * LIMIT
+    ])?;
+    let mut html = String::from("<h1>自分の本棚</h1>");
     let mut count = 0;
     while count < LIMIT {
         let Some(row) = rows.next()? else { break };
@@ -863,53 +838,28 @@ fn work_feed(db: &Db, query: FeedQuery, ranked: bool) -> Result<Html<String>> {
         let id: i64 = row.get(0)?;
         let title: String = row.get(1)?;
         let excerpt: String = row.get(2)?;
-        let votes: i64 = row.get(3)?;
-        let rank = if ranked {
-            format!("<span class='feed-rank'>{}位</span>", offset + count)
-        } else {
-            String::new()
-        };
-        write!(html, "<article class='feed-work'><a href='/works/{id}'>{rank}<h2>{}</h2><p class='text'>{}</p><small>続きが読みたい {votes}</small></a></article>", esc(&title), esc(&excerpt)).unwrap();
+        write!(html, "<article class='feed-work'><a href='/works/{id}'><h2>{}</h2><p class='text'>{}</p></a></article>", esc(&title), esc(&excerpt)).unwrap();
     }
     if count == 0 {
-        let empty = if ranked {
-            "直近７日間の投票はまだありません。"
-        } else {
-            "公開された小説はまだありません。"
-        };
-        write!(html, "<p class='feed-note'>{empty}</p>").unwrap();
+        html.push_str("<p>保存した小説はまだありません。</p>");
     }
-    let has_next = rows.next()?.is_some();
-    if page_number > 1 || has_next {
-        let path = if ranked { "/works/ranking" } else { "/works" };
-        html.push_str("<nav class='feed-pages' aria-label='ページ移動'>");
-        if page_number > 1 {
-            write!(
-                html,
-                "<a href='{path}?page={}'>前のページ</a>",
-                page_number - 1
-            )
-            .unwrap();
-        }
-        if has_next {
-            write!(
-                html,
-                "<a href='{path}?page={}'>次のページ</a>",
-                page_number + 1
-            )
-            .unwrap();
-        }
-        html.push_str("</nav>");
+    if page_number > 1 {
+        write!(
+            html,
+            "<a class='btn secondary' href='/works?page={}'>前のページ</a>",
+            page_number - 1
+        )
+        .unwrap();
     }
-    Ok(layout(
-        if ranked {
-            "ランキング"
-        } else {
-            "新着小説"
-        },
-        &html,
-        true,
-    ))
+    if rows.next()?.is_some() {
+        write!(
+            html,
+            "<a class='btn secondary' href='/works?page={}'>次のページ</a>",
+            page_number + 1
+        )
+        .unwrap();
+    }
+    Ok(layout("自分の本棚", &html, true))
 }
 
 async fn read_work(
@@ -919,22 +869,11 @@ async fn read_work(
 ) -> Result<Html<String>> {
     let viewer = owner(&headers);
     let db = db.lock().unwrap();
-    let (title, body, creator, count, voted): (String, String, String, i64, bool) = db
+    let (title, body): (String, String) = db
         .query_row(
-            "SELECT title, body, owner,
-        (SELECT count(*) FROM votes WHERE work_id = works.id),
-        EXISTS(SELECT 1 FROM votes WHERE work_id = works.id AND owner = ?2)
-        FROM works WHERE id = ?1",
+            "SELECT title, body FROM works WHERE id = ?1 AND owner = ?2",
             params![id, viewer],
-            |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get(4)?,
-                ))
-            },
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?
         .ok_or(AppError(
@@ -942,8 +881,11 @@ async fn read_work(
             "作品が見つかりませんでした。",
         ))?;
     let mut cast = String::new();
-    let mut query = db.prepare("SELECT p.id, p.name FROM personas p JOIN work_personas w ON w.persona_id = p.id WHERE w.work_id = ?1 ORDER BY w.rowid")?;
-    let mut rows = query.query([id])?;
+    let mut query = db.prepare(
+        "SELECT p.id, p.name FROM personas p JOIN work_personas w ON w.persona_id = p.id
+         WHERE w.work_id = ?1 AND p.owner = ?2 ORDER BY w.rowid",
+    )?;
+    let mut rows = query.query(params![id, viewer])?;
     while let Some(row) = rows.next()? {
         let persona_id: i64 = row.get(0)?;
         let name: String = row.get(1)?;
@@ -952,34 +894,12 @@ async fn read_work(
     if !cast.is_empty() {
         cast = format!("<p class='cast-links'>登場ペルソナ {cast}</p>");
     }
-    let vote = if voted {
-        "投票済み"
-    } else {
-        "続きが読みたい"
-    };
-    let disabled = if voted { "disabled" } else { "" };
-    let mut html = format!(
-        "<a class='back' href='/works'>← 新着小説</a><h1>{}</h1>{cast}<article class='story text'>{}</article><form method='post' action='/works/{id}/vote'><button class='btn' {disabled}>{vote} · {count}</button></form>",
+    let html = format!(
+        "<a class='back' href='/works'>← 自分の本棚</a><h1>{}</h1>{cast}<article class='story text'>{}</article><a class='btn secondary' href='/works/{id}/cast'>登場人物を編集する</a><form method='post' action='/works/{id}/remove'><label class='check'><input type='checkbox' required>この小説を削除する</label><button class='btn secondary'>削除</button></form>",
         esc(&title),
         esc(&body)
     );
-    if viewer == creator {
-        write!(
-            html,
-            "<a class='btn secondary' href='/works/{id}/cast'>登場人物を編集する</a>"
-        )
-        .unwrap();
-        write!(html, "<form method='post' action='/works/{id}/remove'><label class='check'><input type='checkbox' required>公開を取り下げる</label><button class='btn secondary'>取り下げる</button></form>").unwrap();
-    }
     Ok(page(&title, &html))
-}
-
-async fn vote(State(db): State<Db>, Path(id): Path<i64>, headers: HeaderMap) -> Result<Redirect> {
-    db.lock().unwrap().execute(
-        "INSERT INTO votes (work_id, owner, voted_at) SELECT id, ?2, unixepoch() FROM works WHERE id = ?1 ON CONFLICT DO NOTHING",
-        params![id, owner(&headers)],
-    )?;
-    Ok(Redirect::to(&format!("/works/{id}")))
 }
 
 async fn remove_work(
@@ -1001,21 +921,7 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     connection.execute_batch("PRAGMA foreign_keys = ON;
         CREATE TABLE IF NOT EXISTS profiles (owner TEXT PRIMARY KEY, answers TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS personas (id INTEGER PRIMARY KEY AUTOINCREMENT, owner TEXT NOT NULL, name TEXT NOT NULL, description TEXT NOT NULL);
-        CREATE TABLE IF NOT EXISTS works (id INTEGER PRIMARY KEY AUTOINCREMENT, owner TEXT NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL);
-        CREATE TABLE IF NOT EXISTS votes (work_id INTEGER REFERENCES works(id) ON DELETE CASCADE, owner TEXT NOT NULL, voted_at INTEGER, PRIMARY KEY(work_id, owner));")?;
-
-    let has_vote_time: bool = connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('votes') WHERE name = 'voted_at')",
-        [],
-        |row| row.get(0),
-    )?;
-    if !has_vote_time {
-        connection.execute("ALTER TABLE votes ADD COLUMN voted_at INTEGER", [])?;
-    }
-    connection.execute(
-        "CREATE INDEX IF NOT EXISTS votes_by_time ON votes(voted_at, work_id)",
-        [],
-    )?;
+        CREATE TABLE IF NOT EXISTS works (id INTEGER PRIMARY KEY AUTOINCREMENT, owner TEXT NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL);")?;
 
     connection.execute_batch(
         "CREATE TABLE IF NOT EXISTS work_personas (
@@ -1023,7 +929,9 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
             persona_id INTEGER NOT NULL REFERENCES personas(id) ON DELETE CASCADE,
             PRIMARY KEY(work_id, persona_id)
         );
-        CREATE INDEX IF NOT EXISTS work_personas_by_persona ON work_personas(persona_id, work_id);",
+        CREATE INDEX IF NOT EXISTS work_personas_by_persona ON work_personas(persona_id, work_id);
+         CREATE INDEX IF NOT EXISTS works_by_owner ON works(owner, id);
+         CREATE INDEX IF NOT EXISTS personas_by_owner ON personas(owner, id);",
     )?;
 
     let app = Router::new()
@@ -1044,19 +952,17 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         .route("/backup", get(backup_page).post(restore_backup))
         .route("/backup/download", get(download_backup))
         .route("/personas", get(personas))
-        .route("/personas/new", get(new_persona).post(publish_persona))
+        .route("/personas/new", get(new_persona).post(save_persona))
         .route("/personas/{id}", get(persona_page))
         .route("/personas/{id}/story", get(persona_story))
         .route("/personas/{id}/remove", post(remove_persona))
         .route("/works", get(works))
-        .route("/works/ranking", get(ranking))
-        .route("/works/new", get(new_work).post(publish_work))
+        .route("/works/new", get(new_work).post(save_work))
         .route("/works/{id}", get(read_work))
         .route(
             "/works/{id}/cast",
             get(edit_work_cast).post(update_work_cast),
         )
-        .route("/works/{id}/vote", post(vote))
         .route("/works/{id}/remove", post(remove_work))
         .layer(DefaultBodyLimit::max(2 * 1024 * 1024))
         .layer(axum::middleware::from_fn(session))
