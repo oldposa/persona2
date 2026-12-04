@@ -1,6 +1,6 @@
 use axum::{
     Form, Router,
-    extract::{DefaultBodyLimit, Multipart, Path, State},
+    extract::{DefaultBodyLimit, Multipart, Path, Query, State},
     http::{HeaderMap, StatusCode, header},
     response::{Html, IntoResponse, Redirect, Response},
     routing::{get, post},
@@ -104,14 +104,30 @@ fn esc(value: &str) -> String {
 }
 
 fn page(title: &str, body: &str) -> Html<String> {
+    layout(title, body, false)
+}
+
+fn layout(title: &str, body: &str, feed: bool) -> Html<String> {
+    let center = if feed {
+        r#"<a class="brand feed-brand" href="/works">小説</a>"#
+    } else {
+        r#"<a class="brand" href="/">PERSONA<span class="dot">.</span></a>"#
+    };
+    let action = if feed {
+        r#"<a class="header-post" href="/works/new">投稿する</a>"#
+    } else {
+        ""
+    };
     Html(format!(
         r##"<!doctype html><html lang="ja"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="theme-color" content="#122447"><title>{} | PERSONA</title>
 <link rel="stylesheet" href="/style.css"></head><body><div class="shell">
-<header><a href="/" class="brand">PERSONA<span class="dot">.</span></a>
-<nav aria-label="メイン"><a href="/works">作品を読む</a><a href="/personas">ペルソナを探す</a></nav></header>
-<main>{body}</main><footer>PERSONA</footer></div></body></html>"##,
+<header class="site-header">
+<details class="site-menu"><summary>☰ メニュー</summary>
+<nav aria-label="メイン"><a href="/">トップ</a><a href="/works">小説を読む</a><a href="/personas">ペルソナを探す</a></nav>
+</details>{center}{action}</header>
+<main>{body}</main></div></body></html>"##,
         esc(title)
     ))
 }
@@ -532,25 +548,80 @@ async fn publish_work(
     Ok(Redirect::to(&format!("/works/{}", db.last_insert_rowid())))
 }
 
-async fn works(State(db): State<Db>) -> Result<Html<String>> {
+#[derive(Deserialize)]
+struct FeedQuery {
+    page: Option<u32>,
+}
+
+async fn works(State(db): State<Db>, Query(query): Query<FeedQuery>) -> Result<Html<String>> {
+    work_feed(&db, query, false)
+}
+
+async fn ranking(State(db): State<Db>, Query(query): Query<FeedQuery>) -> Result<Html<String>> {
+    work_feed(&db, query, true)
+}
+
+fn work_feed(db: &Db, query: FeedQuery, ranked: bool) -> Result<Html<String>> {
+    const LIMIT: i64 = 30;
+    let page_number = i64::from(query.page.unwrap_or(1).max(1));
+    let offset = (page_number - 1) * LIMIT;
     let db = db.lock().unwrap();
-    let mut query =
-        db.prepare("SELECT id, title, substr(body, 1, 110) FROM works ORDER BY id DESC LIMIT 30")?;
-    let mut html =
-        "<h1>新着小説</h1><a class='btn secondary' href='/works/new'>小説を投稿する</a>".to_owned();
-    let mut rows = query.query([])?;
-    let mut any = false;
-    while let Some(row) = rows.next()? {
-        any = true;
+    let mut statement = db.prepare(if ranked {
+        "SELECT w.id, w.title, substr(w.body, 1, 110), count(*) AS score
+         FROM votes v JOIN works w ON w.id = v.work_id
+         WHERE v.voted_at >= unixepoch() - 604800
+         GROUP BY w.id
+         ORDER BY score DESC, w.id DESC LIMIT ?1 OFFSET ?2"
+    } else {
+        "SELECT w.id, w.title, substr(w.body, 1, 110),
+                (SELECT count(*) FROM votes v WHERE v.work_id = w.id)
+         FROM works w ORDER BY w.id DESC LIMIT ?1 OFFSET ?2"
+    })?;
+    let mut rows = statement.query(params![LIMIT + 1, offset])?;
+    let mut html = String::from("<nav class='feed-tabs' aria-label='小説の並び順'>");
+    for (selected, href, label) in [
+        (!ranked, "/works", "新着"),
+        (ranked, "/works/ranking", "ランキング"),
+    ] {
+        let current = if selected { " aria-current='page'" } else { "" };
+        write!(html, "<a href='{href}'{current}>{label}</a>").unwrap();
+    }
+    html.push_str("</nav>");
+    if ranked {
+        html.push_str("<p class='feed-note'>直近７日間の「続きが読みたい」順</p>");
+    }
+    let mut count = 0;
+    while count < LIMIT {
+        let Some(row) = rows.next()? else { break };
+        count += 1;
         let id: i64 = row.get(0)?;
         let title: String = row.get(1)?;
         let excerpt: String = row.get(2)?;
-        write!(html, "<article class='panel'><h2><a href='/works/{id}'>{}</a></h2><p class='text'>{}</p></article>", esc(&title), esc(&excerpt)).unwrap();
+        let votes: i64 = row.get(3)?;
+        let rank = if ranked {
+            format!("<span class='feed-rank'>{}位</span>", offset + count)
+        } else {
+            String::new()
+        };
+        write!(html, "<article class='feed-work'><a href='/works/{id}'>{rank}<h2>{}</h2><p class='text'>{}</p><small>続きが読みたい {votes}</small></a></article>", esc(&title), esc(&excerpt)).unwrap();
     }
-    if !any {
-        html.push_str("<p>公開された小説はまだありません。</p>");
+    if count == 0 {
+        let empty = if ranked { "直近７日間の投票はまだありません。" } else { "公開された小説はまだありません。" };
+        write!(html, "<p class='feed-note'>{empty}</p>").unwrap();
     }
-    Ok(page("新着小説", &html))
+    let has_next = rows.next()?.is_some();
+    if page_number > 1 || has_next {
+        let path = if ranked { "/works/ranking" } else { "/works" };
+        html.push_str("<nav class='feed-pages' aria-label='ページ移動'>");
+        if page_number > 1 {
+            write!(html, "<a href='{path}?page={}'>前のページ</a>", page_number - 1).unwrap();
+        }
+        if has_next {
+            write!(html, "<a href='{path}?page={}'>次のページ</a>", page_number + 1).unwrap();
+        }
+        html.push_str("</nav>");
+    }
+    Ok(layout(if ranked { "ランキング" } else { "新着小説" }, &html, true))
 }
 
 async fn read_work(
@@ -601,7 +672,7 @@ async fn read_work(
 
 async fn vote(State(db): State<Db>, Path(id): Path<i64>, headers: HeaderMap) -> Result<Redirect> {
     db.lock().unwrap().execute(
-        "INSERT INTO votes SELECT id, ?2 FROM works WHERE id = ?1 ON CONFLICT DO NOTHING",
+        "INSERT INTO votes (work_id, owner, voted_at) SELECT id, ?2, unixepoch() FROM works WHERE id = ?1 ON CONFLICT DO NOTHING",
         params![id, owner(&headers)],
     )?;
     Ok(Redirect::to(&format!("/works/{id}")))
@@ -627,7 +698,17 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         CREATE TABLE IF NOT EXISTS profiles (owner TEXT PRIMARY KEY, answers TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS personas (id INTEGER PRIMARY KEY AUTOINCREMENT, owner TEXT NOT NULL, name TEXT NOT NULL, description TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS works (id INTEGER PRIMARY KEY AUTOINCREMENT, owner TEXT NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL);
-        CREATE TABLE IF NOT EXISTS votes (work_id INTEGER REFERENCES works(id) ON DELETE CASCADE, owner TEXT NOT NULL, PRIMARY KEY(work_id, owner));")?;
+        CREATE TABLE IF NOT EXISTS votes (work_id INTEGER REFERENCES works(id) ON DELETE CASCADE, owner TEXT NOT NULL, voted_at INTEGER, PRIMARY KEY(work_id, owner));")?;
+
+    let has_vote_time: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('votes') WHERE name = 'voted_at')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_vote_time {
+        connection.execute("ALTER TABLE votes ADD COLUMN voted_at INTEGER", [])?;
+    }
+    connection.execute("CREATE INDEX IF NOT EXISTS votes_by_time ON votes(voted_at, work_id)", [])?;
 
     let app = Router::new()
         .route("/", get(home))
@@ -636,7 +717,7 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
             get(|| async {
                 (
                     [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
-                    include_str!("../style.css"),
+                    include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/style.css")),
                 )
             }),
         )
@@ -650,6 +731,7 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         .route("/personas/{id}/story", get(persona_story))
         .route("/personas/{id}/remove", post(remove_persona))
         .route("/works", get(works))
+        .route("/works/ranking", get(ranking))
         .route("/works/new", get(new_work).post(publish_work))
         .route("/works/{id}", get(read_work))
         .route("/works/{id}/vote", post(vote))
